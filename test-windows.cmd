@@ -19,6 +19,7 @@ python.exe -X utf8 -c "import numpy" || exit /b 2
 "%bin%\check-dependency.exe" || exit /b 1
 python.exe -X utf8 tests\check_quality.py "%video%" --dual || exit /b 1
 python.exe -X utf8 tests\check_video.py "%video%" || exit /b 1
+python.exe -X utf8 tests\check_color.py "%bin%\encode.py" || exit /b 1
 python.exe -X utf8 tests\check_export.py "%video%" "%bin%\encode.py" || exit /b 1
 python.exe -X utf8 tests\check_pframes.py "%video%" || exit /b 1
 python.exe -X utf8 tests\check_inter.py "%video%" || exit /b 1

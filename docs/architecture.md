@@ -10,8 +10,11 @@ the raw frames to this executable, verifies the resulting packet boundaries, the
 video into an optional MKV or MP4 container with audio from the input. No AV1 re-encode occurs
 during muxing. Both paths use BT.709 primaries and matrix coefficients. Video defaults to the
 BT.709 transfer function. The file converter preserves explicit sRGB transfer, and the raw
-CLI accepts `--transfer srgb` for those sources. When sound starts before the first video frame,
-the muxer delays that frame so an MP4 edit list cannot cut off the leading audio.
+CLI accepts `--transfer srgb` for those sources. The converter honors the FCC input matrix.
+For linear SDR input it keeps 12-bit 4:4:4 samples through padding, then uses FFmpeg's
+`colorspace` filter to apply the BT.709 transfer before reducing to 8-bit 4:2:0.
+When sound starts before the first video frame, the muxer delays that frame so an MP4
+edit list cannot cut off the leading audio.
 
 ## CUDA inter frames
 
@@ -186,6 +189,9 @@ an average target without a hard peak or buffer guarantee. Single pictures and n
 exceptionally complex sources may be outside the attainable rate range.
 
 ## Validation and scope
+
+Run `python tests/check_color.py` with FFmpeg on PATH to verify the converter’s samples
+without a GPU. It checks linear gray, FCC red, fine color detail, shadow precision and padding.
 
 `tests/check_video.py` and `tests/check_pframes.py` compare every displayed sample with the
 encoder's reconstruction using dav1d. `tests/check_inter.py` exercises the older inter modes.
