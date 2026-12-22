@@ -1180,24 +1180,17 @@ __device__ __forceinline__ void win_group(uint16_t *c, uint32_t N, uint32_t m, c
     c[N] = (uint16_t)cnt;
 }
 
-// Three warps per tile: warp 0 computes the coded words of 32-symbol windows (phase A, CDF
-// adaptation) into a shared ring; warp 1 lane 0 runs the range of the coder over them (phase B1:
-// the serial chain from symbol to symbol) into a second ring, and warp 2 lane 0 the low end, carries
-// and bytes (phase B2).  The per-window cost is max(A, B1, B2) instead of A + B.  (Rc32, the A/B
-// variant, keeps one coder thread: warp 1 lane 0 does B1 + B2.)
-#define AV1G_WIN_RING 8
+// A tile is a pipeline of 32-symbol windows. At step i, warp 0 models
+// window i, warp 1 advances the range for i-1, and warp 2 emits i-2.
+// Adjacent stages access opposite halves of each double buffer. The CTA
+// barrier publishes results and retires reads before a half is reused.
 struct WinShared {
-    uint32_t ring[AV1G_WIN_RING][32];   // coded words
-    uint32_t ring2[AV1G_WIN_RING][32];  // B1 -> B2: (r - u) | d << 16
-    uint32_t sw[32];                    // producer: per lane s | kind << 8
-    int prod, cons;                     // windows produced / consumed by B1
-    int prod2, cons2;                   // windows B1 handed to B2 / B2 consumed
+    uint32_t ring[2][32];   // coded words
+    uint32_t ring2[2][32];  // (r - u) | d << 16
+    uint32_t sw[32];        // producer: per lane s | kind << 8
 };
 constexpr size_t kWinSmem = sizeof(av1g_cdfs) + sizeof(WinShared);
 constexpr int kWinThreads = 96;
-
-__device__ __forceinline__ int vload(const int *p) { return *(const volatile int *)p; }
-__device__ __forceinline__ void vstore(int *p, int v) { *(volatile int *)p = v; }
 
 template <class Coder>
 __global__ void __launch_bounds__(kWinThreads) k_entropy_win(const uint32_t *syms, const uint64_t *tb, const uint64_t *te,
@@ -1212,25 +1205,27 @@ __global__ void __launch_bounds__(kWinThreads) k_entropy_win(const uint32_t *sym
     {
         const uint4 *src = (const uint4 *)(cdfDef + av1g_coeff_cdf_q_ctx(tq[t]));
         for (int i = threadIdx.x; i < (int)(sizeof(av1g_cdfs) / 16); i += kWinThreads) sh4[i] = src[i];
-        if (threadIdx.x == 0) { W.prod = 0; W.cons = 0; W.prod2 = 0; W.cons2 = 0; }
         __syncthreads();
     }
     const uint64_t b = tb[t], e = te[t];
     const uint32_t nWin = (uint32_t)((e - b + 31) / 32);
     PROF(unsigned long long pT0 = clock64(), pA = 0, pB = 0, pG = 0, pW = 0, pc[2] = {0, 0};)
-    if (warp == 0) {
-        // ---------------- phase A (producer) ----------------
-        uint32_t next = b + lane < e ? syms[b + lane] : 0u;
-        for (uint32_t w = 0; w < nWin; w++) {
+    constexpr int lastWarp = kSplit ? 2 : 1;
+    const bool writer = warp == lastWarp && lane == 0;
+    Coder rc;
+    if (writer) rc.init(out + capOff[t], (uint32_t)(capOff[t + 1] - capOff[t]));
+    uint32_t rng = 0x8000;
+    uint32_t next = warp == 0 && b + lane < e ? syms[b + lane] : 0u;
+    PROF(unsigned long long pC = 0;)
+    for (uint32_t step = 0; step < nWin + lastWarp; ++step) {
+        const uint32_t w = step - warp;  // underflows during pipeline fill
+        if (warp == 0 && w < nWin) {
             const uint64_t w0 = b + 32ull * w;
             const uint32_t nv = (uint32_t)min((uint64_t)32, e - w0);
             const uint32_t word = next;
             next = w0 + 32 + lane < e ? syms[w0 + 32 + lane] : 0u;  // prefetch the next window
-            if (lane == 0)
-                while ((int)w - vload(&W.cons) >= AV1G_WIN_RING) __nanosleep(32);
-            __syncwarp();
             PROF(const unsigned long long pa0 = clock64();)
-            uint32_t *sc = W.ring[w % AV1G_WIN_RING];
+            uint32_t *sc = W.ring[w & 1];
             const uint32_t kind = (uint32_t)lane < nv ? word >> 24 : AV1G_SYM_BOOL;
             const uint32_t s = (word >> 16) & 15u, off = word & 0xFFFFu;
             // symbols sharing a CDF form a group; its first lane applies the group's updates in
@@ -1249,22 +1244,11 @@ __global__ void __launch_bounds__(kWinThreads) k_entropy_win(const uint32_t *sym
             }
             __syncwarp();
             PROF(pA += clock64() - pa0;)
-            if (lane == 0) {
-                __threadfence_block();
-                vstore(&W.prod, (int)w + 1);
-            }
-        }
-    } else if (kSplit && warp == 1) {
-        if (lane == 0) {
-            // ---------------- phase B1 (the range, one thread): coded word -> (r - u, d) ----------------
-            uint32_t rng = 0x8000;   // Rc64::init
-            for (uint32_t w = 0; w < nWin; w++) {
-                while (vload(&W.prod) <= (int)w) __nanosleep(32);   // backing off: a spinning thread slows the producer's shared-memory accesses
-                while ((int)w - vload(&W.cons2) >= AV1G_WIN_RING) __nanosleep(32);
-                __threadfence_block();
+        } else if constexpr (kSplit) {
+            if (warp == 1 && lane == 0 && w < nWin) {
                 PROF(const unsigned long long pb0 = clock64();)
-                const uint32_t *sc = W.ring[w % AV1G_WIN_RING];
-                uint32_t *so = W.ring2[w % AV1G_WIN_RING];
+                const uint32_t *sc = W.ring[w & 1];
+                uint32_t *so = W.ring2[w & 1];
                 const uint32_t nv = (uint32_t)min((uint64_t)32, (uint64_t)(e - (b + 32ull * w)));
                 if (nv == 32) {   // a full window (all but a tile's last): 16-byte loads and stores
                     const uint4 *s4 = (const uint4 *)sc;
@@ -1284,23 +1268,10 @@ __global__ void __launch_bounds__(kWinThreads) k_entropy_win(const uint32_t *sym
                 } else {
                     for (uint32_t j = 0; j < nv; j++) so[j] = rc_range(rng, sc[j]);
                 }
-                __threadfence_block();
-                vstore(&W.cons, (int)w + 1);
-                vstore(&W.prod2, (int)w + 1);
                 PROF(pB += clock64() - pb0;)
-            }
-        }
-    } else if (kSplit && warp == 2) {
-        if (lane == 0) {
-            // ---------------- phase B2 (low, carries and bytes, one thread) ----------------
-            Rc64 rc;
-            rc.init(out + capOff[t], (uint32_t)(capOff[t + 1] - capOff[t]));
-            PROF(unsigned long long pC = 0;)
-            for (uint32_t w = 0; w < nWin; w++) {
-                while (vload(&W.prod2) <= (int)w) __nanosleep(32);
-                __threadfence_block();
+            } else if (writer && w < nWin) {
                 PROF(const unsigned long long pc0 = clock64();)
-                const uint32_t *so = W.ring2[w % AV1G_WIN_RING];
+                const uint32_t *so = W.ring2[w & 1];
                 const uint32_t nv = (uint32_t)min((uint64_t)32, (uint64_t)(e - (b + 32ull * w)));
                 if (nv == 32) {
                     const uint4 *s4 = (const uint4 *)so;
@@ -1317,44 +1288,25 @@ __global__ void __launch_bounds__(kWinThreads) k_entropy_win(const uint32_t *sym
                 } else {
                     for (uint32_t j = 0; j < nv; j++) rc_low(rc, so[j] PROF(, pc));
                 }
-                __threadfence_block();
-                vstore(&W.cons2, (int)w + 1);
                 PROF(pC += clock64() - pc0;)
             }
-            const int n = rc.done();
-            PROF(if (t < 4096) { g_prof[t][0] = clock64() - pT0; g_prof[t][5] = pc[0]; g_prof[t][6] = pC; })
-            sizeArr[t] = n < 0 ? 0 : (uint64_t)n;
-            if (n < 0) atomicOr(&st->error, AV1G_GPU_ERR_OUTPUT);
-        }
-    } else if (warp == 1 && lane == 0) {
-        // ---------------- phase B (consumer, one thread; the Rc32 A/B variant) ----------------
-        Coder rc;
-        rc.init(out + capOff[t], (uint32_t)(capOff[t + 1] - capOff[t]));
-        for (uint32_t w = 0; w < nWin; w++) {
-            while (vload(&W.prod) <= (int)w) {}
-            __threadfence_block();
+        } else if (writer && w < nWin) {
             PROF(const unsigned long long pb0 = clock64();)
-            const uint32_t *sc = W.ring[w % AV1G_WIN_RING];
+            const uint32_t *sc = W.ring[w & 1];
             const uint32_t nv = (uint32_t)min((uint64_t)32, (uint64_t)(e - (b + 32ull * w)));
-            uint32_t cw = sc[0];
-            for (uint32_t j = 0; j < nv; j++) {
-                const uint32_t cur = cw;
-                cw = sc[j + 1 < 32 ? j + 1 : 31];
-                rc_code(rc, cur PROF(, pc));
-            }
-            __threadfence_block();
-            vstore(&W.cons, (int)w + 1);
+            for (uint32_t j = 0; j < nv; ++j) rc_code(rc, sc[j] PROF(, pc));
             PROF(pB += clock64() - pb0;)
         }
+        __syncthreads();
+    }
+    if (writer) {
         const int n = rc.done();
-        PROF(if (t < 4096) { g_prof[t][0] = clock64() - pT0; g_prof[t][2] = pB; g_prof[t][5] = pc[0]; g_prof[t][6] = pc[1]; })
         sizeArr[t] = n < 0 ? 0 : (uint64_t)n;
         if (n < 0) atomicOr(&st->error, AV1G_GPU_ERR_OUTPUT);
+        PROF(if (t < 4096) { g_prof[t][0] = clock64() - pT0; g_prof[t][5] = pc[0]; g_prof[t][6] = kSplit ? pC : pc[1]; })
     }
 #ifdef AV1G_ENTROPY_PROFILE
-    if (kSplit && warp == 1 && lane == 0 && t < 4096) g_prof[t][2] = pB;
-#endif
-#ifdef AV1G_ENTROPY_PROFILE
+    if (warp == 1 && lane == 0 && t < 4096) g_prof[t][2] = pB;
     if (warp == 0 && lane == 0 && t < 4096) { g_prof[t][1] = pA; g_prof[t][3] = pG; g_prof[t][4] = pW; }
 #endif
 }

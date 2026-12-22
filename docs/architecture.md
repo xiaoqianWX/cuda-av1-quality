@@ -11,10 +11,15 @@ video into an optional MKV or MP4 container with audio from the input. No AV1 re
 during muxing. Both paths use BT.709 primaries and matrix coefficients. Video defaults to the
 BT.709 transfer function. The file converter preserves explicit sRGB transfer, and the raw
 CLI accepts `--transfer srgb` for those sources. The converter honors the FCC input matrix.
-For linear SDR input it keeps 12-bit 4:4:4 samples through padding, then uses FFmpeg's
-`colorspace` filter to apply the BT.709 transfer before reducing to 8-bit 4:2:0.
-When sound starts before the first video frame, the muxer delays that frame so an MP4
-edit list cannot cut off the leading audio.
+For odd dimensions it pads in 4:4:4 so the final source row and column survive.
+When the input transfer or primaries need conversion, the intermediate is 12-bit
+4:4:4 and FFmpeg's `colorspace` filter converts the samples before downsampling.
+Explicit range tags take precedence over pixel-format defaults. The converter
+expands limited RGB channels before conversion to YUV.
+
+The IVF time base has whole-frame ticks. For an audio lead, the converter shifts
+audio on its finer input clock and restores the offset on the muxer's output
+clock. This preserves fractional-frame leads and avoids trimming early audio.
 
 ## CUDA inter frames
 
@@ -191,7 +196,15 @@ exceptionally complex sources may be outside the attainable rate range.
 ## Validation and scope
 
 Run `python tests/check_color.py` with FFmpeg on PATH to verify the converter’s samples
-without a GPU. It checks linear gray, FCC red, fine color detail, shadow precision and padding.
+without a GPU. It checks linear gray, FCC red, SDR primaries and transfer, limited RGB,
+fine color detail, shadow precision and padding. `tests/check_cli.py` checks destination
+paths, keyframe tile overrides, film grain references and legacy inter headers. Both
+dav1d and libaom must decode all frames without reporting bitstream errors.
+
+For an optional GPU check, run `python tests/check_sanitizer.py path/to/av1gpu-video`
+with NVIDIA Compute Sanitizer installed. This checks a three-frame synthetic sequence
+under Racecheck, Synccheck, Memcheck and Initcheck and compares the resulting streams.
+The small fixture exercises keyframe coding, filtering and reference reordering.
 
 `tests/check_video.py` and `tests/check_pframes.py` compare every displayed sample with the
 encoder's reconstruction using dav1d. `tests/check_inter.py` exercises the older inter modes.
