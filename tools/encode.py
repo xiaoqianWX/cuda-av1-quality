@@ -51,8 +51,9 @@ def rgb_input(stream):
 
 def color_filters(stream, input_range, w, h, width, height):
     rgb = rgb_input(stream)
+    pix_fmt = stream.get("pix_fmt", "")
     tagged = stream.get("color_range")
-    full = tagged == "pc" if tagged in ("tv", "pc") else rgb or stream.get("pix_fmt", "").startswith("yuvj")
+    full = tagged == "pc" if tagged in ("tv", "pc") else rgb or pix_fmt.startswith("yuvj")
     if input_range != "auto":
         full = input_range == "full"
 
@@ -75,7 +76,13 @@ def color_filters(stream, input_range, w, h, width, height):
         raise ValueError("Unsupported color metadata. Convert the source to BT.709 SDR first.")
 
     vf = []
-    if rgb and not full:
+    if not full and pix_fmt in ("yuvj420p", "yuvj422p", "yuvj444p", "yuvj440p", "yuvj411p"):
+        # swscale forces JPEG formats to full range. Preserve the codes and
+        # chroma layout while dropping the JPEG alias, then tag them limited
+        # so the normal conversion below expands the range exactly once.
+        planar = pix_fmt.replace("yuvj", "yuv", 1)
+        vf += ["scale=in_range=pc:out_range=pc", f"format={planar}", "setparams=range=tv"]
+    elif rgb and not full:
         # swscale's in_range does not expand limited RGB channels. Normalize
         # legal black/white (16/235 shifted up to 16 bits) before YUV conversion.
         expand = "(val-4096)*65535/56064+0.5"

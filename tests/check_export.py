@@ -78,6 +78,18 @@ def main(binary, wrapper):
             assert min(y[318:191 * 320:320]) >= 250 and min(y[190 * 320:191 * 320 - 1]) >= 250
             assert max(y[319::320]) <= 5 and max(y[191 * 320:]) <= 5
         print("Verified decoded source edges and black padding", flush=True)
+        # MJPEG reports full range even when the stored codes span 16..235.
+        ramp = b"".join(bytes([y]) * 32 for y in (16, 126, 235)) * 32 + bytes([128]) * 1536
+        run([*ffmpeg, "-f", "rawvideo", "-pix_fmt", "yuvj420p", "-s", "96x32", "-r", "24", "-i", "-",
+             "-c:v", "mjpeg", "-q:v", "1", "ramp.avi"], input=ramp * 3)
+        for mode, expected in [("auto", (16, 126, 235)), ("limited", (0, 128, 255))]:
+            dest = f"ramp-{mode}.ivf"
+            run([*converter, "ramp.avi", dest, "--input-range", mode, "--qindex", "1", "--verify"])
+            raw = run([*ffmpeg, "-c:v", "libdav1d", "-i", dest, "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+            # Sample the center of each 32-pixel band, away from compression edges.
+            actual = raw[16 * 96 + 16:17 * 96:32]
+            assert len(actual) == 3 and max(abs(a - b) for a, b in zip(actual, expected)) <= 2, (mode, list(actual))
+        print("Verified full and limited MJPEG exports", flush=True)
         # The file wrapper must pass the exact same samples as the raw-video CLI
         # for a correctly tagged, aligned, lossless 4:2:0 source.
         run([*ffmpeg, "-f", "lavfi", "-i", "testsrc2=s=320x192:r=24:d=1",

@@ -14,8 +14,10 @@ CLI accepts `--transfer srgb` for those sources. The converter honors the FCC in
 For odd dimensions it pads in 4:4:4 so the final source row and column survive.
 When the input transfer or primaries need conversion, the intermediate is 12-bit
 4:4:4 and FFmpeg's `colorspace` filter converts the samples before downsampling.
-Explicit range tags take precedence over pixel-format defaults. The converter
-expands limited RGB channels before conversion to YUV.
+Explicit range tags take precedence over pixel-format defaults, and `--input-range`
+overrides both. A limited-range `yuvj*` source first passes through the corresponding
+planar YUV format with its sample values and chroma layout intact. This lets FFmpeg
+apply the requested range once. Limited RGB channels are expanded before conversion to YUV.
 
 The IVF time base has whole-frame ticks. For an audio lead, the converter shifts
 audio on its finer input clock and restores the offset on the muxer's output

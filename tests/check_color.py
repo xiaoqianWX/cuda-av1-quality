@@ -93,6 +93,23 @@ def main(wrapper):
         actual = frame[0], frame[256], frame[320]
         assert max(abs(a - b) for a, b in zip(actual, expected)) <= 2, (standard, actual)
 
+    # The JPEG pixel formats imply full range to swscale, even for an
+    # explicit limited-range request. Compare all planes to ordinary YUV.
+    for layout, samples in [("420p", 64), ("422p", 128), ("444p", 256), ("440p", 128), ("411p", 64)]:
+        jpeg = "yuvj" + layout
+        ramp = bytes([16, 126, 235, 126]) * 64 + bytes([128]) * (2 * samples)
+        for trc, matrix, mid in [("bt709", "bt709", 128), ("smpte170m", "smpte170m", 128),
+                                 ("linear", "bt709", 180)]:
+            for tag, override in [("tv", "auto"), ("pc", "limited")]:
+                row = convert(ramp, jpeg, tag, trc, matrix, primaries=matrix, override=override)
+                assert row[0] <= 2 and abs(row[1] - mid) <= 2 and row[2] >= 253, (jpeg, trc, tag, list(row[:3]))
+        for tag, override in [("pc", "auto"), ("tv", "full")]:
+            row = convert(ramp, jpeg, tag, "bt709", "bt709", override=override)
+            assert row[:3] == ramp[:3], (jpeg, tag, list(row[:3]))
+        color = bytes([126]) * 256 + bytes([90, 166]) * samples
+        expected = convert(color, "yuv" + layout, "tv", "bt709", "bt709")
+        assert convert(color, jpeg, "pc", "bt709", "bt709", override="limited") == expected, jpeg
+
     # Explicit source tags take precedence over RGB defaults, and a user
     # override takes precedence over incorrect tags.
     limited = struct.pack("<4H", 64, 504, 940, 64) * (16 * 16 * 3 // 4)
