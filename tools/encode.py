@@ -43,6 +43,72 @@ def ratio(value):
         return Fraction()
 
 
+def rgb_input(stream):
+    fmt = stream.get("pix_fmt", "")
+    return (fmt.startswith(("rgb", "bgr", "gbr", "argb", "abgr", "0rgb", "0bgr", "x2rgb", "x2bgr"))
+            or stream.get("color_space") == "gbr")
+
+
+def color_filters(stream, input_range, w, h, width, height):
+    rgb = rgb_input(stream)
+    tagged = stream.get("color_range")
+    full = tagged == "pc" if tagged in ("tv", "pc") else rgb or stream.get("pix_fmt", "").startswith("yuvj")
+    if input_range != "auto":
+        full = input_range == "full"
+
+    matrices = {"bt470bg": "bt601", "smpte170m": "bt601", "smpte240m": "smpte240m", "fcc": "fcc",
+                "bt709": "bt709", "gbr": "bt709", None: "bt709", "unknown": "bt709"}
+    space = stream.get("color_space")
+    matrix = matrices.get(space)
+    primaries = stream.get("color_primaries")
+    transfer = stream.get("color_transfer")
+    output_transfer = "iec61966-2-1" if video_transfer(stream) == "srgb" else "bt709"
+    supported_primaries = {None, "unknown", "bt709", "bt470m", "bt470bg", "smpte170m",
+                           "smpte240m", "film", "smpte431", "smpte432", "jedec-p22", "ebu3213"}
+    supported_transfers = {None, "unknown", "bt709", "linear", "bt470m", "bt470bg",
+                           "smpte170m", "smpte240m", "iec61966-2-1"}
+    if not matrix or primaries not in supported_primaries or transfer not in supported_transfers:
+        raise ValueError("Unsupported color metadata. Convert the source to BT.709 SDR first.")
+
+    vf = []
+    if rgb and not full:
+        # swscale's in_range does not expand limited RGB channels. Normalize
+        # legal black/white (16/235 shifted up to 16 bits) before YUV conversion.
+        expand = "(val-4096)*65535/56064+0.5"
+        vf += ["setparams=range=pc", "format=gbrp16le", f"lutrgb=r={expand}:g={expand}:b={expand}"]
+        full = True
+
+    transform = (primaries not in (None, "unknown", "bt709") or
+                 transfer not in (None, "unknown", output_transfer))
+    # pad rounds the source rectangle down to the chroma grid. Keep all
+    # samples until after padding odd dimensions and applying transfer curves.
+    odd = w % 2 or h % 2
+    fmt = "yuv444p12" if transform else "yuv444p" if odd else "yuv420p"
+    # When colorspace is doing the transfer/primaries conversion, let it
+    # handle the original YUV matrix and range in the same operation.
+    source_range = "pc" if full else "tv"
+    intermediate_range = source_range if transform else "pc"
+    intermediate_matrix = matrix if transform and not rgb else "bt709"
+    vf += [f"scale={w}:{h}:in_range={source_range}:out_range={intermediate_range}:"
+           f"in_color_matrix={matrix}:out_color_matrix={intermediate_matrix}",
+           f"format={fmt}", "setsar=1"]
+    if (w, h) != (width, height):
+        print(f"Padding {w}x{h} to {width}x{height} on the right and bottom.")
+        vf.append(f"pad={width}:{height}:0:0:black")
+    if transform:
+        yuv_space = "bt709" if rgb or space in (None, "unknown") else space
+        convert = (f"colorspace=ispace={yuv_space}:irange={intermediate_range}:primaries=bt709:"
+                   f"trc={output_transfer}:space=bt709:range=pc:format=yuv420p")
+        if primaries in (None, "unknown"):
+            convert += ":iprimaries=bt709"
+        if transfer in (None, "unknown"):
+            convert += f":itrc={output_transfer}"
+        vf.append(convert)
+    elif odd:
+        vf += ["scale=in_range=pc:out_range=pc:in_color_matrix=bt709:out_color_matrix=bt709", "format=yuv420p"]
+    return vf
+
+
 def settings(stream, args):
     if stream.get("color_transfer") in {"smpte2084", "arib-std-b67"} or \
             stream.get("color_primaries") == "bt2020" or stream.get("color_space") in {"bt2020nc", "bt2020c"}:
@@ -67,28 +133,8 @@ def settings(stream, args):
         raise ValueError("Specify the source rate with --fps, for example --fps 30000/1001.")
     if avg and nominal and abs(float(avg / nominal - 1)) > 0.001:
         print(f"Input timing varies. Rendering at constant {fps} fps. Use --fps to select a different rate.")
-    pixfmt = stream.get("pix_fmt", "")
-    full = stream.get("color_range") == "pc" or pixfmt.startswith(("yuvj", "rgb", "bgr", "gbr"))
-    if args.input_range != "auto":
-        full = args.input_range == "full"
-    matrix = {"bt470bg": "bt601", "smpte170m": "bt601", "smpte240m": "smpte240m", "fcc": "fcc"}.get(
-        stream.get("color_space"), "bt709")
-    linear = stream.get("color_transfer") == "linear"
-    # Preserve chroma detail and near-black precision until the nonlinear
-    # BT.709 transfer has been applied to each pixel.
-    scale_format = "yuv444p12" if linear else "yuv420p"
-    vf = ["setpts=PTS-STARTPTS", f"fps={fps}:round=near",
-          f"scale={w}:{h}:in_range={'pc' if full else 'tv'}:out_range=pc:in_color_matrix={matrix}:out_color_matrix=bt709",
-          f"format={scale_format}", "setsar=1"]
-    if (w, h) != (width, height):
-        print(f"Padding {w}x{h} to {width}x{height} on the right and bottom.")
-        vf.append(f"pad={width}:{height}:0:0:black")
-    if linear:
-        # colorspace needs even dimensions. Let it downsample on output.
-        convert = "colorspace=ispace=bt709:irange=pc:all=bt709:range=pc:format=yuv420p"
-        if stream.get("color_primaries") in (None, "unknown"):
-            convert += ":iprimaries=bt709"
-        vf.append(convert)
+    vf = ["setpts=PTS-STARTPTS", f"fps={fps}:round=near"]
+    vf += color_filters(stream, args.input_range, w, h, width, height)
     return width, height, fps, ",".join(vf)
 
 
@@ -114,8 +160,7 @@ def video_transfer(stream):
     # Scale changes matrix and range. Do not reinterpret explicit sRGB
     # samples as BT.709 merely because both standards share primaries.
     tag = stream.get("color_transfer")
-    if tag == "iec61966-2-1" or (tag in (None, "unknown") and
-                                stream.get("pix_fmt", "").startswith(("rgb", "bgr", "gbr"))):
+    if tag == "iec61966-2-1" or (tag in (None, "unknown") and rgb_input(stream)):
         return "srgb"
     return "bt709"
 
@@ -187,19 +232,18 @@ def export(args):
         result = work / "video.ivf"
         if ext != ".ivf":
             mux = [ffmpeg, "-hide_banner", "-v", "warning", "-xerror", "-nostdin", "-n"]
-            if audio_count:
-                # The IVF video starts at zero. FFmpeg normalizes the second input to
-                # its container start. A negative audio offset can trim the beginning
-                # of a track in MP4, so delay whichever input starts later.
-                start = float(info["format"].get("start_time", 0))
-                delay = float(stream.get("start_time", start)) - start
-                if delay > 0:
-                    mux += ["-itsoffset", f"{delay:.9f}"]
             mux += ["-i", str(result)]
             if audio_count:
-                if delay < 0:
+                # IVF ticks are whole frames. Offset the audio input on its
+                # finer clock, then restore the start on the muxer's clock so
+                # MP4 edit lists do not trim an audio lead.
+                start = float(info["format"].get("start_time", 0))
+                delay = float(stream.get("start_time", start)) - start
+                if delay:
                     mux += ["-itsoffset", f"{-delay:.9f}"]
                 mux += ["-i", str(source)]
+                if delay > 0:
+                    mux += ["-output_ts_offset", f"{delay:.9f}"]
             mux += ["-map", "0:v:0", "-c:v", "copy", "-map_chapters", "-1"]
             if audio_count:
                 mux += ["-map", "1:a", "-c:a", args.audio]

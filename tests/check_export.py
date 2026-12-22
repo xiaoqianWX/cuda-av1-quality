@@ -65,6 +65,19 @@ def main(binary, wrapper):
         run([*converter, "odd.mkv", "padded.mkv", "--verify", "--qindex", "104"])
         padded = inspect("padded.mkv")[0]
         assert (padded["width"], padded["height"], int(padded["nb_read_frames"])) == (320, 192, 24)
+        # Geometry alone misses a last row or column replaced by the pad color.
+        run([*ffmpeg, "-f", "lavfi", "-i", "color=white:s=320x192:r=24:d=0.125",
+             "-vf", "format=yuv444p,crop=319:191:0:0,setparams=range=tv:color_primaries=bt709:"
+                    "color_trc=bt709:colorspace=bt709", "-c:v", "ffv1", "white.mkv"])
+        run([*converter, "white.mkv", "white.ivf", "--verify", "--qindex", "1"])
+        raw = run([*ffmpeg, "-c:v", "libdav1d", "-i", "white.ivf", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+        area = 320 * 192
+        assert len(raw) == 3 * area * 3 // 2
+        for offset in range(0, len(raw), area * 3 // 2):
+            y = raw[offset:offset + area]
+            assert min(y[318:191 * 320:320]) >= 250 and min(y[190 * 320:191 * 320 - 1]) >= 250
+            assert max(y[319::320]) <= 5 and max(y[191 * 320:]) <= 5
+        print("Verified decoded source edges and black padding", flush=True)
         # The file wrapper must pass the exact same samples as the raw-video CLI
         # for a correctly tagged, aligned, lossless 4:2:0 source.
         run([*ffmpeg, "-f", "lavfi", "-i", "testsrc2=s=320x192:r=24:d=1",
@@ -87,11 +100,11 @@ def main(binary, wrapper):
         run([*converter, "srgb.mkv", "srgb.ivf", "--verify"])
         srgb = inspect("srgb.ivf")[0]
         assert srgb["color_transfer"] == "iec61966-2-1" and srgb["color_range"] == "pc"
-        # An MP4 edit list can silently discard leading audio if the new
-        # video origin is forced to zero. Preserve the quarter-second lead.
+        # This audio lead is deliberately not an integer number of video ticks.
+        # It must survive muxing without dropping the start of the track.
         (work / "chapters.txt").write_text(
             ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Marker\n", encoding="utf-8")
-        run([*ffmpeg, "-itsoffset", "0.25", "-i", "aligned.mkv", "-i", src, "-f", "ffmetadata",
+        run([*ffmpeg, "-itsoffset", "0.14", "-i", "aligned.mkv", "-i", src, "-f", "ffmetadata",
              "-i", "chapters.txt", "-map", "0:v", "-map", "1:a:0", "-map_chapters", "2",
              "-c", "copy", "audio-first.mkv"])
         for name, options in (("audio-first.mkv", []), ("shift.mp4", ["--audio", "aac"]),
@@ -100,8 +113,21 @@ def main(binary, wrapper):
                 run([*converter, "audio-first.mkv", name, "--verify", *options])
             probe = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-show_chapters", "-of", "json", name]))
             vid, aud = probe["streams"][:2]
-            assert abs(float(vid["start_time"]) - float(aud["start_time"]) - .25) < .002, (name, vid, aud)
+            assert abs(float(vid["start_time"]) - float(aud["start_time"]) - .14) < .002, (name, vid, aud)
             assert len(probe["chapters"]) == int(name == "audio-first.mkv"), name
+            pcm = run([*ffmpeg, "-i", name, "-map", "0:a:0", "-f", "s16le", "-"])
+            if name == "audio-first.mkv":
+                reference_pcm = pcm
+            elif name.endswith(".mkv"):
+                assert pcm == reference_pcm, name
+            else:
+                assert abs(len(pcm) - len(reference_pcm)) <= 2 * 1024, name
+        # At 1 fps, rounding the offset to IVF ticks would lose the entire lead.
+        run([*ffmpeg, "-itsoffset", "0.4", "-i", "aligned.mkv", "-i", src, "-map", "0:v",
+             "-map", "1:a:0", "-c", "copy", "lead.mkv"])
+        run([*converter, "lead.mkv", "low-rate.mkv", "--fps", "1", "--verify"])
+        vid, aud = inspect("low-rate.mkv")[:2]
+        assert abs(float(vid["start_time"]) - float(aud["start_time"]) - .4) < .002
         print("Verified MP4 and MKV audio lead and chapter handling", flush=True)
         # Some FFmpeg versions omit primaries and transfer metadata if
         # only codec options are supplied. Check the fixture before use.

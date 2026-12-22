@@ -10,7 +10,7 @@ Use an NVIDIA GPU and a driver compatible with the installed CUDA Toolkit. This 
 
 - Install Visual Studio 2022 with Desktop development using C++, the Windows SDK, CMake 3.24+ and Ninja.
 - Install a recent CUDA Toolkit with NVCC and nvJPEG. Check that `CUDA_PATH` points to the toolkit. CUDA 12 is the minimum in CMake. Choose a version supporting your GPU and compiler.
-- Put Python 3.11+, `ffmpeg` and `ffprobe` on PATH. Use an FFmpeg build with the libdav1d and libaom-av1 decoders for the regression suite. The Python tests use NumPy.
+- Put Python 3.11+, `ffmpeg` and `ffprobe` on PATH. Use an FFmpeg build with the `colorspace` and `lutrgb` filters and the libdav1d and libaom-av1 decoders for the regression suite. The Python tests use NumPy.
 
 Run in PowerShell from the source root.
 
@@ -33,6 +33,7 @@ The converter copies audio by default, checks the exported streams and refuses t
 ## Scope
 
 - Use trusted, progressive SDR input. Output is constant-frame-rate AV1 Main, full-range 8-bit 4:2:0 with a BT.709 matrix. Variable-rate input is resampled. Dimensions are padded to multiples of eight when needed.
+- The converter handles tagged linear SDR, BT.470BG and SMPTE 170M sources and preserves explicit sRGB transfer. It rejects unsupported color metadata. Use `--input-range` to correct an inaccurate full or limited range tag.
 - The converter selects one video stream and omits subtitles, chapters and attachments. Keep the original files. Check color, audio sync and playback on the intended device.
 - The bitrate target applies to the average video payload. Lookahead and reference reordering add delay. The encoder offers no hard peak bitrate, latency or decoder-buffer guarantee.
 - The wrapper uses temporary disk space alongside the destination. No 10-bit or HDR output is implemented.
