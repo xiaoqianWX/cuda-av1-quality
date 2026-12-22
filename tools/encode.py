@@ -63,11 +63,15 @@ def color_filters(stream, input_range, w, h, width, height):
     primaries = stream.get("color_primaries")
     transfer = stream.get("color_transfer")
     output_transfer = "iec61966-2-1" if video_transfer(stream) == "srgb" else "bt709"
-    supported_primaries = {None, "unknown", "bt709", "bt470m", "bt470bg", "smpte170m",
-                           "smpte240m", "film", "smpte431", "smpte432", "jedec-p22", "ebu3213"}
+    # A matrix conversion alone can darken saturated colors outside BT.709.
+    # Keep the primaries allowlist independent of transfer curve names.
+    supported_primaries = {None, "unknown", "bt709", "bt470bg", "smpte170m",
+                           "smpte240m", "jedec-p22", "ebu3213"}
+    if primaries not in supported_primaries:
+        raise ValueError(f"Unsupported color primaries {primaries!r}. Convert the source to BT.709 SDR first.")
     supported_transfers = {None, "unknown", "bt709", "linear", "bt470m", "bt470bg",
                            "smpte170m", "smpte240m", "iec61966-2-1"}
-    if not matrix or primaries not in supported_primaries or transfer not in supported_transfers:
+    if not matrix or transfer not in supported_transfers:
         raise ValueError("Unsupported color metadata. Convert the source to BT.709 SDR first.")
 
     vf = []

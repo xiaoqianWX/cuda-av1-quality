@@ -34,6 +34,7 @@ The converter copies audio by default, checks the exported streams and refuses t
 
 - Use trusted, progressive SDR input. Output is constant-frame-rate AV1 Main, full-range 8-bit 4:2:0 with a BT.709 matrix. Variable-rate input is resampled. Dimensions are padded to multiples of eight when needed.
 - The converter handles tagged linear SDR, BT.470BG and SMPTE 170M sources and preserves explicit sRGB transfer. It rejects unsupported color metadata. Use `--input-range` to correct an inaccurate full or limited range tag.
+- Convert footage tagged with DCI-P3 (`smpte431`), Display P3 (`smpte432`), `bt470m` or `film` primaries to BT.709 SDR before export. The converter rejects these primaries because it does not perform gamut mapping. The `bt470m` transfer curve remains supported with compatible primaries.
 - The converter selects one video stream and omits subtitles, chapters and attachments. Keep the original files. Check color, audio sync and playback on the intended device.
 - The bitrate target applies to the average video payload. Lookahead and reference reordering add delay. The encoder offers no hard peak bitrate, latency or decoder-buffer guarantee.
 - The wrapper uses temporary disk space alongside the destination. No 10-bit or HDR output is implemented.

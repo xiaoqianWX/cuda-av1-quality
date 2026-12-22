@@ -10,6 +10,21 @@ from types import SimpleNamespace
 def main(wrapper):
     settings = runpy.run_path(str(wrapper))["settings"]
 
+    # A valid SDR transfer does not make out-of-gamut primaries safe.
+    # Test the support boundary before any FFmpeg or GPU process is started.
+    args = SimpleNamespace(fps=None, input_range="auto")
+    stream = dict(width=16, height=16, avg_frame_rate="24", pix_fmt="rgb24",
+                  color_range="pc", color_space="gbr", color_transfer="iec61966-2-1")
+    for tag in ("smpte431", "smpte432", "bt470m", "film"):
+        try:
+            settings(dict(stream, color_primaries=tag), args)
+        except ValueError as exc:
+            assert tag in str(exc) and "BT.709 SDR" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"Accepted unsupported color primaries {tag}")
+    for tag in ("bt709", "bt470bg", "smpte170m", "smpte240m", "jedec-p22", "ebu3213"):
+        settings(dict(stream, color_primaries=tag), args)
+
     def convert(raw, fmt, rng, transfer, matrix, size=(16, 16), primaries="bt709", override="auto"):
         args = SimpleNamespace(fps=None, input_range=override)
         width, height = size
@@ -47,6 +62,10 @@ def main(wrapper):
     linear = convert(stripes, "rgb24", "pc", "linear", "gbr")
     control = convert(stripes, "rgb24", "pc", "bt709", "gbr")
     assert max(abs(a - b) for a, b in zip(linear[:256], control[:256])) <= 2, (list(linear[:2]), list(control[:2]))
+
+    # BT.470M as a transfer curve is distinct from BT.470M primaries.
+    gray = convert(bytes([128]) * 768, "rgb24", "pc", "bt470m", "gbr", primaries="bt709")
+    assert 113 <= gray[0] <= 119, gray[0]
 
     # A 10-bit ramp near black should retain its steps through the linear
     # segment of the BT.709 transfer function, whose slope is 4.5.

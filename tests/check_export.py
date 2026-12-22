@@ -136,6 +136,15 @@ def main(binary, wrapper):
              "-c:v", "ffv1", "hdr-tag.mkv"])
         hdr = inspect("hdr-tag.mkv")[0]
         assert hdr["color_primaries"] == "bt2020" and hdr["color_transfer"] == "smpte2084"
+        # Previously this saturated Display P3 red exported as RGB (212, 0, 0)
+        # even with --verify, which checks decodability and frame count.
+        run([*ffmpeg, "-f", "rawvideo", "-s", "64x64", "-r", "24", "-pix_fmt", "rgb24", "-i", "-",
+             "-vf", "format=bgr0,setparams=range=pc:color_primaries=smpte432:color_trc=iec61966-2-1:colorspace=gbr",
+             "-c:v", "ffv1", "p3.mkv"], input=bytes([255, 0, 0]) * 64 * 64 * 3)
+        p3 = inspect("p3.mkv")[0]
+        assert (p3["color_primaries"], p3["color_transfer"]) == ("smpte432", "iec61966-2-1")
+        run([*converter, "p3.mkv", "p3-out.mkv", "--verify"], success=False)
+        assert not (work / "p3-out.mkv").exists()
         for f, options in [(src, ["--mbps", "0"]), (src, ["--qindex", "999"]), (src, ["--fps", "0"]),
                            ("hdr-tag.mkv", []), ("missing.mp4", [])]:
             run([*converter, f, "bad.mkv", *options], success=False)
