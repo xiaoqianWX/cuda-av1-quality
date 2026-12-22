@@ -40,7 +40,8 @@ call :lib webp webmproject/libwebp v1.5.0 "-DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BU
 :build
 if /i "%~1"=="deps" exit /b 0
 cmake -S "%src%" -B "%dest%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native "-DCMAKE_PREFIX_PATH=%prefix%" "-DJPEG_LIBRARY=%prefix%\lib\jpeg-static.lib" "-DZLIB_LIBRARY=%prefix%\lib\zlibstatic.lib" || exit /b 1
-set "NVCC_APPEND_FLAGS=%NVCC_APPEND_FLAGS% --split-compile=12"
+rem CUDA 12.0 lacks split compilation. Use it only when this compiler supports it.
+nvcc.exe --help | findstr.exe /L /C:"--split-compile" >nul && set "NVCC_APPEND_FLAGS=%NVCC_APPEND_FLAGS% --split-compile=12"
 cmake --build "%dest%" --config Release --target %target% -j 4 || exit /b 1
 echo Built %target% in %dest%\third_party\av1gpu
 exit /b 0
