@@ -204,9 +204,12 @@ paths, keyframe tile overrides, film grain references and legacy inter headers. 
 dav1d and libaom must decode all frames without reporting bitstream errors.
 
 For an optional GPU check, run `python tests/check_sanitizer.py path/to/av1gpu-video`
-with NVIDIA Compute Sanitizer installed. This checks a three-frame synthetic sequence
-under Racecheck, Synccheck, Memcheck and Initcheck and compares the resulting streams.
-The small fixture exercises keyframe coding, filtering and reference reordering.
+with NVIDIA Compute Sanitizer installed. Racecheck, Synccheck, Memcheck and Initcheck
+must produce identical streams for each of two three-frame clips. The 72×56 clip
+covers a single superblock row. The 144×80 clip spans three columns and two rows,
+so one keyframe wavefront includes blocks from both rows. For this clip the test
+also checks the CPU entropy run's decision grid for an intra block with neighbors
+above, left and above-left, then compares each sanitized encode with that stream.
 
 `tests/check_video.py` and `tests/check_pframes.py` compare every displayed sample with the
 encoder's reconstruction using dav1d. `tests/check_inter.py` exercises the older inter modes.
