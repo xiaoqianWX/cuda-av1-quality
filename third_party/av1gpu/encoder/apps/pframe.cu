@@ -21,6 +21,7 @@
 #include "pframe_tile.cuh"
 #include "pframe_job.cuh"
 #include "pframe_predict.cuh"
+#include <cuda/atomic>
 
 #include <algorithm>
 #include <chrono>
@@ -1069,6 +1070,8 @@ __device__ int chooseLumaType(int txSz, bool enabled, int reduced, bool exhausti
         }
         float score = 0.f;
         if (kept && step >= candBase + nCand && t == AV1G_DCT_DCT) {
+            // The preceding scan reads coefficients owned by other lanes.
+            __syncwarp();
             for (int i = threadIdx.x & 31; i < nq; i += 32) q[i] = keep[size_t(i / keepW) * keepStride + i % keepW];
             __syncwarp();
             o = oDct;
@@ -1195,6 +1198,10 @@ __device__ __forceinline__ void evaluateOne(EvalArgs a, const int slot) {
 #pragma unroll
                 for (int k = 0; k < S; k++) v += part[k];
                 __syncthreads();
+            } else {
+                // The SSE loop reads one byte per lane. Finish those reads
+                // before another lane restores four pixels with a packed store.
+                __syncwarp();
             }
             const float J = (float)v + a.lambda * (t ? fbits(t) * a.filterBias : fbits(t));
             if (J < bestJ) {
@@ -3775,6 +3782,7 @@ __device__ void intraReconBlock(const IntraArgs &a, IntraScratch<1 << LW, 1 << L
     typeOut = skip ? AV1G_DCT_DCT : pt[0].type;
 }
 __global__ void __launch_bounds__(96) intraRecon(IntraArgs a) {
+    using Progress = cuda::atomic_ref<int, cuda::thread_scope_device>;
     __shared__ IntraScratch<64> S;
     __shared__ IntraPart pt[3];
     __shared__ int sbShared;
@@ -3800,11 +3808,14 @@ __global__ void __launch_bounds__(96) intraRecon(IntraArgs a) {
     for (int k = tid; k < n; k += 96) any |= a.sel[(list[k].r >> 1) * gcols + (list[k].c >> 1)] != 0;
     if (__syncthreads_or(any)) {
         if (!tid) {
-            const volatile int *done = a.done;
-            if (sr > 0) while (done[(sr - 1) * sbCols + sc] != a.tag) {}
-            if (sc > 0) while (done[sr * sbCols + sc - 1] != a.tag) {}
-            if (sr > 0 && sc > 0) while (done[(sr - 1) * sbCols + sc - 1] != a.tag) {}
-            __threadfence();
+            // The CTA barriers extend the acquire/release handoff to all lanes.
+            auto waitFor = [&](int index) {
+                Progress done(a.done[index]);
+                while (done.load(cuda::memory_order_acquire) != a.tag) __nanosleep(32);
+            };
+            if (sr > 0) waitFor(sb - sbCols);
+            if (sc > 0) waitFor(sb - 1);
+            if (sr > 0 && sc > 0) waitFor(sb - sbCols - 1);
         }
         __syncthreads();
         for (int k = 0; k < n; k++) {
@@ -3850,9 +3861,8 @@ __global__ void __launch_bounds__(96) intraRecon(IntraArgs a) {
             __syncthreads();   // the next block reads this one's reconstruction and reuses the scratch
         }
     }
-    __threadfence();
     __syncthreads();
-    if (!tid) atomicExch(a.done + sb, a.tag);
+    if (!tid) Progress(a.done[sb]).store(a.tag, cuda::memory_order_release);
 }
 
 // Phases 2 and 3: one thread per block of the lists.

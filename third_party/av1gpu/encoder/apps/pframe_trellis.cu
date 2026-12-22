@@ -99,6 +99,8 @@ struct Tx {
             sum += rate(c, eob, q);
         }
         const float bits = fixed(eob) + warp_sum(sum);
+        // A following candidate may overwrite coefficients in another lane's scan.
+        __syncwarp();
         return warp_sum(dist) + lambda * bits;
     }
 
@@ -165,6 +167,7 @@ struct Tx {
                 cut = at;
             }
         }
+        __syncwarp();
         for (int c = cut + lane; c < eob; c += 32) q[scan[c]] = 0;
         __syncwarp();
         return cut;

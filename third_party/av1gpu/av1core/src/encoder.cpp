@@ -1485,7 +1485,7 @@ void write_headers(const av1g_frame_params *fp, const TileInfo &tiles, int level
         for (int i = 0; i < (mono ? 1 : 3); i++) fh.put(0, 2);   // lr_type RESTORE_NONE
     if (!lossless) fh.put(fp->tx_mode_select ? 1 : 0, 1);  // tx_mode_select
     fh.put(fp->reduced_tx_set ? 1 : 0, 1);  // reduced_tx_set
-    write_video_grain(fh, grain, seed, false);
+    write_video_grain(fh, grain, seed, -1);
     fh.byte_align();
 }
 

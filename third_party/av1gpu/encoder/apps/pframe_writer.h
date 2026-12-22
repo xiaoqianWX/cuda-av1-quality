@@ -190,7 +190,7 @@ inline void header(av1g::BitWriter &b, const FrameParams &fp, const av1g::TileIn
     if (skipModeAllowed(fp)) b.bit(fp.skipModePresent);   // skip_mode_present
     b.bit(fp.reducedTxSet);      // reduced_tx_set
     for (int r = 0; r < 7; ++r) b.bit(0);   // is_global
-    av1g::write_video_grain(b, fp.grain, fp.grainSeed, true);
+    av1g::write_video_grain(b, fp.grain, fp.grainSeed, fp.refSlot[0]);
 }
 
 // OBU_FRAME (with an optional temporal delimiter) from the header parameters and the coded tiles in raster order.

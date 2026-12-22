@@ -65,5 +65,8 @@ bin=build/third_party/av1gpu
 "$bin/check-motion"
 "$bin/check-dependency"
 python3 tests/check_quality.py "$bin/av1gpu-video" --dual
+python3 tests/check_color.py "$bin/encode.py"
+python3 tests/check_cli.py "$bin/av1gpu-video"
+python3 tests/check_export.py "$bin/av1gpu-video" "$bin/encode.py"
 python3 "$bin/encode.py" input.mp4 output.mkv --mbps 8 --verify
 ```

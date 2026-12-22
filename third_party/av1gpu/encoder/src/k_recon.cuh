@@ -101,7 +101,7 @@ struct RcShared {
     int taskC[32], taskT[32], taskP[32], taskE[32];
     int nTask;
     float finD, finR;               // rc_final_quant: winner's distortion / rate (tx-size search)
-    int errFlag[2], nzFlag[2];      // cta_inverse_add, per RcGrp half
+    int errFlag[2], nzFlag[2];      // cta_inverse_add, per scratch plane
     int eobUV[2];                   // concurrent chroma finals: eob of U / V
     int nTxb, nCoef;
     int finEob;
@@ -119,18 +119,17 @@ struct RcShared {
 };
 
 // ---------------------------------------------------------------------------
-// threads of a CTA-wide helper: the CTA (barrier 0), or one half of it for the concurrent U / V chroma finals
-// (threads 0-63 / 64-127 on the named barriers 2 / 3, the ids of rc_edges' chroma halves; immediates, see rc_edges)
+// Reconstruct luma with the whole CTA. The two chroma planes can take
+// different numbers of inverse retries, so each uses an independent warp.
 struct RcGrp {
-    int t, nt, k, bar;   // thread index in the group, group size, half (0: CTA or U, 1: V), barrier id
+    int t, nt, k;   // thread index, group size and scratch plane
     __device__ __forceinline__ void sync() const {
-        if (bar == 0) __syncthreads();
-        else if (bar == 2) asm volatile("bar.sync 2, 64;" ::: "memory");
-        else asm volatile("bar.sync 3, 64;" ::: "memory");
+        if (nt == RC_NT) __syncthreads();
+        else __syncwarp();
     }
 };
-__device__ __forceinline__ RcGrp rc_cta() { return RcGrp{(int)threadIdx.x, RC_NT, 0, 0}; }
-__device__ __forceinline__ RcGrp rc_half() { const int k = threadIdx.x >> 6; return RcGrp{(int)threadIdx.x & 63, 64, k, 2 + k}; }
+__device__ __forceinline__ RcGrp rc_cta() { return RcGrp{(int)threadIdx.x, RC_NT, 0}; }
+__device__ __forceinline__ RcGrp rc_chroma_warp() { return RcGrp{(int)threadIdx.x & 31, 32, (int)threadIdx.x >> 6}; }
 
 // exact inverse transform + reconstruction (group g), mirrors av1g_inv_txfm2d / av1g_add_residual.
 // q may be modified (halved) when the coefficients violate the conformance ranges
@@ -180,10 +179,12 @@ __device__ int cta_inverse_add(int W, int H, RcShared<BD> &S, int16_t *q, int tx
         fixes++;
         for (int idx = tid; idx < T.n; idx += nt) {
             q[idx] = (int16_t)(q[idx] / 2);
-            if (q[idx]) nzFlag = 1;
+            if (q[idx]) atomicOr(&nzFlag, 1);
         }
         g.sync();
-        if (!nzFlag) return fixes;  // all zero now: no residual
+        const bool retry = nzFlag != 0;
+        g.sync();  // all warps must read the result before thread 0 resets it
+        if (!retry) return fixes;  // all zero now: no residual
     }
     const int fud = av1g_flip_ud(txType), flr = av1g_flip_lr(txType);
     for (int p = tid; p < W * H; p += nt) {
@@ -754,15 +755,12 @@ __device__ __forceinline__ void rc_edges(RcShared<BD> &S, const GpImage &I, int 
     const int maxX = ((I.MiCols * 4) >> (plane ? SS : 0)) - 1, maxY = ((I.MiRows * 4) >> (plane ? SS : 0)) - 1;
     av1g_pixel_t(BD) *A = S.ea[plane] + AV1G_EDGE_OFF, *L = S.el[plane] + AV1G_EDGE_OFF;
     const int t = (int)threadIdx.x - tid0;
+    // Every caller enters with the full CTA. The two chroma groups have
+    // disjoint destinations and can publish their edges at the same barrier.
+    if (t >= 0 && t < nt)
+        build_edges_par<BD>(gp_rec<BD>(I, plane), I.rpitch[plane], px, py, lw, lh, haveL, haveA, haveAR, haveBL, maxX, maxY, A, L, t, nt);
+    __syncthreads();
     if (t < 0 || t >= nt) return;
-    build_edges_par<BD>(gp_rec<BD>(I, plane), I.rpitch[plane], px, py, lw, lh, haveL, haveA, haveAR, haveBL, maxX, maxY, A, L, t, nt);
-    // the group of nt threads is warp-aligned (nt = 32 or 64): sync the warps of the group
-    // named barrier ids must be immediates: with a register id ptxas reserves all 16 hardware barriers
-    // (EIATTR_NUM_BARRIERS 16), which limits k_recon to ONE resident CTA per SM instead of 4
-    if (nt <= 32) __syncwarp();
-    else if (plane == 0) asm volatile("bar.sync 1, %0;" ::"r"(nt));
-    else if (plane == 1) asm volatile("bar.sync 2, %0;" ::"r"(nt));
-    else asm volatile("bar.sync 3, %0;" ::"r"(nt));
     if (t < 32) {   // F6: the DC sums over the group's first warp (warp_dc_value: av1g_dc_value's sums and rounding), not one thread
         const int dcv = warp_dc_value<BD>(A, L, haveL, haveA, lw, lh);
         if (t == 0) {
@@ -1596,25 +1594,26 @@ __device__ __noinline__ void rc_chroma(int W, int H, RcShared<BD> &S, const GpBa
         for (int k = 0; k < 2; k++)
             if (keptUV[k] < 0 && S.taskP[t] == 1 + k && S.taskC[t] == (cfl ? 255 : bestUvC)) keptUV[k] = t;
     if (SS && keptUV[0] >= 0 && keptUV[1] >= 0) {
-        // 4:2:0 (one tx block per plane), both winners' levels kept: U on threads 0-63 and V on 64-127 at once,
-        // each with its own levels, residual buffer and edge slot (0 / 2); recorded in the loop's order (U, V).
-        // Big tx: U's levels in S.qfin, V's in S.u.inv.res[3072, 4096) (above both residual buffers)
-        const RcGrp g = rc_half();
-        const int pl = 1 + g.k, kept = keptUV[g.k], c = cfl ? 255 : bestUvC;
-        int16_t *q = !bigC ? rc_taskq(S.u, kept) : g.k ? S.u.inv.res + 3072 : S.qfin;
-        if (bigC) for (int i = g.t; i < T.n; i += g.nt) q[i] = S.bigQ[kept * 1024 + i];
-        Px *dst = gp_rec<BD>(I, pl) + (size_t)cy * I.rpitch[pl] + cx;
-        if (g.t < 32) rc_prepare_edges<BD>(S, pl, c, cfl, T.lw, T.lh);
-        g.sync();
-        rc_write_pred<BD>(W, H, S, pl, c, cfl, cfl ? S.cflAlpha[pl - 1] : 0, dst, I.rpitch[pl], g, 2 * g.k);
-        if (S.taskE[kept] > 0) {
-            const int fixes = cta_inverse_add(W, H, S, q, txSz, uvTxType, bq.dcQ[pl], bq.acQ[pl], av1g_qm(I.usingQm, I.qm[pl], pl, txSz, uvTxType),
-                                              dst, I.rpitch[pl], g);
-            if (fixes && g.t == 0) atomicAdd(&B.stats[3], 1u);
+        // Warps 0 and 2 use their own edge slots. Big transforms use
+        // S.qfin for U and S.u.inv.res[3072, 4096) for V.
+        if ((tid & 63) < 32) {
+            const RcGrp g = rc_chroma_warp();
+            const int pl = 1 + g.k, kept = keptUV[g.k], c = cfl ? 255 : bestUvC;
+            int16_t *q = !bigC ? rc_taskq(S.u, kept) : g.k ? S.u.inv.res + 3072 : S.qfin;
+            if (bigC) for (int i = g.t; i < T.n; i += g.nt) q[i] = S.bigQ[kept * 1024 + i];
+            Px *dst = gp_rec<BD>(I, pl) + (size_t)cy * I.rpitch[pl] + cx;
+            rc_prepare_edges<BD>(S, pl, c, cfl, T.lw, T.lh);
+            g.sync();
+            rc_write_pred<BD>(W, H, S, pl, c, cfl, cfl ? S.cflAlpha[pl - 1] : 0, dst, I.rpitch[pl], g, 2 * g.k);
+            if (S.taskE[kept] > 0) {
+                const int fixes = cta_inverse_add(W, H, S, q, txSz, uvTxType, bq.dcQ[pl], bq.acQ[pl], av1g_qm(I.usingQm, I.qm[pl], pl, txSz, uvTxType),
+                                                  dst, I.rpitch[pl], g);
+                if (fixes && g.t == 0) atomicAdd(&B.stats[3], 1u);
+            }
+            const int eob = rc_record_txb_at<SS, BD>(W, H, S, B, sb, I, pl, txSz, uvTxType, x4, y4, sbr4, sbc4, q, g,
+                                                     (uint32_t)S.nCoef + g.k * T.n, S.nTxb + g.k);
+            if (g.t == 0) S.eobUV[g.k] = eob;
         }
-        const int eob = rc_record_txb_at<SS, BD>(W, H, S, B, sb, I, pl, txSz, uvTxType, x4, y4, sbr4, sbc4, q, g,
-                                                 (uint32_t)S.nCoef + g.k * T.n, S.nTxb + g.k);
-        if (g.t == 0) S.eobUV[g.k] = eob;
         __syncthreads();
         // one word each: merged into a wider load they would also read S.nTxb, which thread 0 updates below
         eobs[0] = *(const volatile int *)&S.eobUV[0];

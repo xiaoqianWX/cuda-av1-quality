@@ -234,5 +234,6 @@ __device__ __noinline__ EvalOut rc_eval(const int16_t *res, float *tmp, int16_t 
     EvalOut o;
     rc_fwd<G>(res, tmp, W, H, e.txSz, e.txType, L);
     rc_quant_rate<BD, G>(tmp, q, e, o, W, H, L);
+    L.sync();  // finish scans before the group reuses the candidate scratch
     return o;
 }

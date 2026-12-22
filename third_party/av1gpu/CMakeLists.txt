@@ -239,6 +239,9 @@ add_executable(av1gpu-video
     encoder/apps/pframe_reuse.cu
     encoder/apps/pframe_trellis.cu
 )
+if(WIN32)
+    target_sources(av1gpu-video PRIVATE encoder/apps/av1gpu.manifest)
+endif()
 target_compile_options(av1gpu-video PRIVATE ${AV1GPU_CUDA_OPTIONS})
 target_link_libraries(av1gpu-video PRIVATE av1gpu_encoder)
 target_include_directories(av1gpu-video PRIVATE av1core/src)

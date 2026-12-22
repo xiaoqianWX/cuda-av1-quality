@@ -80,7 +80,7 @@ inline void resetCounters(EntropyState &s) {
     clearCounters(s.interTxType, 3);
     clearCounters(s.interTxType8, 3);
 }
-inline std::vector<uint8_t> packet(int w,int h,const std::vector<MotionBlock>& blocks,int modeCount,int grain,uint16_t seed,bool rolling, const int16_t *levels = nullptr, bool skipEmpty = false, int step = 2, int qindex = 0, bool luma8 = false, const uint8_t *txMap = nullptr, bool anchor = false, bool refreshAnchor = false, int motionBlockSize = 64, EntropyState *persistent = nullptr) {
+inline std::vector<uint8_t> packet(int w,int h,const std::vector<MotionBlock>& blocks,int modeCount,int grain,uint16_t seed,bool rolling, const int16_t *levels = nullptr, bool skipEmpty = false, int step = 2, int qindex = 0, bool luma8 = false, const uint8_t *txMap = nullptr, bool anchor = false, bool refreshAnchor = false, int motionBlockSize = 64, EntropyState *persistent = nullptr, bool enableCdef = false) {
     const int cols=(w+63)/64, rows=(h+63)/64;
     const int motionCols=(w+motionBlockSize-1)/motionBlockSize;
     EntropyState local;
@@ -107,6 +107,7 @@ inline std::vector<uint8_t> packet(int w,int h,const std::vector<MotionBlock>& b
     if (qindex) {
         b.bit(0);      // delta_q_present
         b.put(0, 16);  // deblock levels, sharpness, delta disabled
+        if (enableCdef) b.put(0, 16);  // damping, cdef_bits=0, one zero-strength Y/UV pair
         b.put(0, 6);   // lr_params: lr_type RESTORE_NONE for Y, U, V (video sequence headers enable restoration)
         b.bit(!luma8); // TX_MODE_SELECT for 4x4 luma, TX_MODE_LARGEST for 8x8
     }
@@ -120,7 +121,7 @@ inline std::vector<uint8_t> packet(int w,int h,const std::vector<MotionBlock>& b
             translation(b,motionX(m, step), primary ? motionX(m, state.previousStep) : 0);
         }
     }
-    av1g::write_video_grain(b,grain,seed,true);
+    av1g::write_video_grain(b,grain,seed,0);  // LAST always uses slot zero here
     b.byte_align();
     auto &seg = state.seg;
     const size_t capacity = blocks.size()*16 + (cols+rows)*256 + 16 + (levels ? size_t(w)*h*8 : 0);

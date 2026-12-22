@@ -391,6 +391,7 @@ int main(int argc, char **argv) {
     // still-image pipeline otherwise supplies the sRGB transfer tag.
     uint8_t videoTransfer = 1;
     float kfTileMp = 2.f;
+    bool kfTilesExplicit = false;
     int kfTileC = 2, kfTileR = 2;
     for (int i = 6; i < argc; ++i) {
         if (!strcmp(argv[i], "--transfer") && i + 1 < argc) {
@@ -401,6 +402,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(argv[i], "--kf-tiles") && i + 1 < argc) {
+            kfTilesExplicit = true;
             const char *v = argv[++i];
             if (!strcmp(v, "0")) kfTileMp = 0.f;
             else {
@@ -593,6 +595,9 @@ int main(int argc, char **argv) {
             pfCutPreset = false;
         } else if (!strcmp(argv[i], "--pf-cut-preset") && i + 1 < argc) {
             pfCutPresetName = argv[++i];
+            // Validate before opening the destination, even if cuts are disabled.
+            GpConfig check;
+            if (!apply_preset(check, pfCutPresetName)) { fprintf(stderr, "unknown --pf-cut-preset\n"); return 2; }
         } else if (!strcmp(argv[i], "--pf-no-lr")) {
             pfLr = false;
         } else if (!strcmp(argv[i], "--pf-fast")) {
@@ -822,7 +827,7 @@ int main(int argc, char **argv) {
     // key frames: the fast preset (9-22% faster encodes than slow for +0.2..1.1% BD-rate, five clips); --kf-preset slow
     // for the old quality
     if (usePframes && !kfPresetSet) apply_preset(cfg, "fast");
-    if (usePframes && kfTileMp > 0) {
+    if (usePframes || kfTilesExplicit) {
         // key frames of at least kfTileMp megapixels use 2^C x 2^R tiles: independent intra wavefronts and entropy
         // coders (one tile reconstructs at most one superblock diagonal at a time)
         cfg.tileMinMp = kfTileMp; cfg.tileColsLog2 = kfTileC; cfg.tileRowsLog2 = kfTileR;
@@ -847,7 +852,12 @@ int main(int argc, char **argv) {
     bool haveCut = false;
     if (usePframes && pfCutPreset) {
         GpConfig cc = cfg;
-        if (!apply_preset(cc, pfCutPresetName)) { fprintf(stderr, "unknown --pf-cut-preset\n"); return 2; }
+        apply_preset(cc, pfCutPresetName);  // validated during option parsing
+        if (kfTilesExplicit) {
+            cc.tileMinMp = cfg.tileMinMp;
+            cc.tileColsLog2 = cfg.tileColsLog2;
+            cc.tileRowsLog2 = cfg.tileRowsLog2;
+        }
         cc.P.filterIntra = cfg.P.filterIntra;
         cc.fLf = cfg.fLf;
         cc.fCdef = cfg.fCdef;
@@ -870,6 +880,7 @@ int main(int argc, char **argv) {
 
     std::vector<uint8_t> src, padded[3];
     uint64_t frameCount = 0;
+    bool legacyCdef = false;
     double gpuMs = 0;
     const auto wallStart = std::chrono::steady_clock::now();
     GpEntScratch scratch;
@@ -1293,7 +1304,7 @@ int main(int argc, char **argv) {
             fp.lrType[0] = flt.lrLuma ? 2 : 0;   // lr_type 2: RESTORE_WIENER
             pfLrFrames += flt.lrLuma;
             fp.grain = grain;
-            fp.grainSeed = uint16_t(7391 + frameCount * 31847);
+            fp.grainSeed = uint16_t(7391 + frameOrder * 31847);
             for (int k = 0; k < 4; ++k) fp.lfLevel[k] = flt.lf[k];
             fp.lfSharpness = flt.sharpness;
             fp.cdef = pfCdef;
@@ -2203,7 +2214,7 @@ int main(int argc, char **argv) {
                 auto obu = inter::packet(w,h,blocks,modeCount,grain,uint16_t(7391+frameCount*31847),rolling,
                                          useResiduals ? residualLevels.data() : nullptr, (residualThreshold || interQindex), motionStep, interQindex, luma8,
                                          adaptiveTx ? txMap.data() : nullptr, useAnchor, refreshAnchor, motionBlockSize,
-                                         persistentCdf ? &interEntropy : nullptr);
+                                         persistentCdf ? &interEntropy : nullptr, legacyCdef);
                 if(same) {
                     heldPacket = std::move(obu);
                     ++held;
@@ -2250,6 +2261,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < inputs.size(); ++i) {
             std::vector<uint8_t> obu;
             frames[i].fp.transfer_characteristics = videoTransfer;
+            if (frameCount == 0) legacyCdef = frames[i].fp.enable_cdef != 0;
             if (gp_assemble_obus(&frames[i].fp, tiles[i], true, obu, err, true, frameCount == 0, grain,
                                  uint16_t(7391 + frameCount * 31847), &videoLevel) ||
                 !write_ivf_frame(outFile, obu, frameCount)) {

@@ -39,13 +39,15 @@ struct BitWriter {
 };
 
 // Luma-only synthetic grain with constant strength over the full sample range.
-inline void write_video_grain(BitWriter &bits, int strength, uint16_t seed, bool inter) {
+// A negative reference writes a new model. Inter frames may only inherit
+// from a slot present in this frame's ref_frame_idx list.
+inline void write_video_grain(BitWriter &bits, int strength, uint16_t seed, int referenceSlot) {
     if (!strength) return;
     bits.bit(1);                // apply_grain
     bits.put(seed, 16);
-    if (inter) {
-        bits.bit(0);            // reuse model from keyframe in slot 0
-        bits.put(0, 3);
+    if (referenceSlot >= 0) {
+        bits.bit(0);            // update_grain = 0
+        bits.put(referenceSlot, 3);
         return;
     }
     bits.put(2, 4);
